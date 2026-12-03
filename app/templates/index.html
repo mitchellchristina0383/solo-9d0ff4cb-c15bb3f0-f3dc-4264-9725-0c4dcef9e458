@@ -20,9 +20,14 @@
   .tag{padding:1px 6px;border-radius:3px;font-size:12px;white-space:nowrap}
   .st-RESTORING{background:#fef9c3}.st-READY{background:#dcfce7}
   .st-FAILED{background:#fee2e2}.st-RETURNED{background:#e5e7eb}
+  .st-COLD_READ{background:#dbeafe}.st-HOT_WRITE{background:#ffedd5}
+  .st-OK{background:#dcfce7}.st-ERROR{background:#fee2e2}
   .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px}
   form{display:inline}
   .muted{color:#666;font-size:12px}
+  .panel{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px 14px;margin:8px 0}
+  .panel .row{margin:6px 0}
+  input[type=number]{width:90px;padding:3px 6px;font-size:12px}
 </style>
 </head>
 <body>
@@ -93,6 +98,82 @@
   </tr>
   {% else %}
   <tr><td colspan="7" class="muted">（空）</td></tr>
+  {% endfor %}
+</table>
+
+<h2>磁盘读写卡顿监控（服务端记录，关页也不丢；只保留最近 20 条）</h2>
+<div class="panel">
+  <div class="row">
+    <strong>模拟下一次卡顿：</strong>
+    <form method="post" action="{{ url_for('schedule_io_block_form') }}">
+      <input type="hidden" name="kind" value="COLD_READ">
+      <button type="submit" {% if pending_block or active_block %}disabled{% endif %}>下一次冷盘读卡住</button>
+    </form>
+    <form method="post" action="{{ url_for('schedule_io_block_form') }}">
+      <input type="hidden" name="kind" value="HOT_WRITE">
+      <button type="submit" {% if pending_block or active_block %}disabled{% endif %}>下一次热卷写卡住</button>
+    </form>
+    <form method="post" action="{{ url_for('release_io_block_form') }}">
+      <input type="hidden" name="fail" value="0">
+      <button type="submit" {% if not active_block %}disabled{% endif %}>手动放行（正常返回）</button>
+    </form>
+    <form method="post" action="{{ url_for('release_io_block_form') }}">
+      <input type="hidden" name="fail" value="1">
+      <button type="submit" {% if not active_block %}disabled{% endif %}>放行并模拟报错</button>
+    </form>
+  </div>
+  <div class="row">
+    <strong>单次读写告警阈值：</strong>
+    <form method="post" action="{{ url_for('set_slow_io_threshold_form') }}">
+      <input type="number" name="threshold" step="0.1" min="0.1" value="{{ slow_io_threshold }}"> 秒
+      <button type="submit">保存阈值</button>
+    </form>
+    <span class="muted">只计本次读写本身：暂停、分块间延时、SHA-256 校验均不计入</span>
+  </div>
+  <div class="row">
+    <strong>当前状态：</strong>
+    {% if active_block %}
+      <span class="tag st-{{ active_block.kind }}">卡顿中 · {{ active_block.kind_label }}</span>
+      序号 #{{ active_block.seq }}，包号 <span class="mono">{{ active_block.package_id }}</span>，
+      已等待 <span class="mono">{{ active_block.elapsed_sec }}</span> 秒（页面刷新后更新），
+      开始于 {{ active_block.started_at }}
+      {% if active_block.order_ids %}
+        ；期间等待这份恢复的调阅单：
+        {% for oid in active_block.order_ids %}<span class="tag st-RESTORING mono">{{ oid }}</span> {% endfor %}
+      {% else %}
+        ；<span class="muted">本次读写开始时还没有挂在该副本上的调阅单</span>
+      {% endif %}
+    {% elif pending_block %}
+      <span class="tag st-{{ pending_block.kind }}">已挂起 · 下一次{{ pending_block.kind_label }}</span>
+      挂起时间 {{ pending_block.scheduled_at }}，等对应读写发生即卡住
+    {% else %}
+      <span class="muted">无挂起、无卡顿中的读写</span>
+    {% endif %}
+  </div>
+</div>
+
+<h2>卡顿记录（单次读写耗时 ≥ 阈值才入列，同一次读写只记一条）</h2>
+<table>
+  <tr><th>序号</th><th>类型</th><th>包号</th><th>本次读写耗时(秒)</th><th>结果</th><th>错误信息</th><th>期间等待该恢复的调阅单</th><th>开始时间</th></tr>
+  {% for r in slow_io_records %}
+  <tr>
+    <td class="mono">#{{ r.seq }}</td>
+    <td><span class="tag st-{{ r.kind }}">{{ io_kind_labels[r.kind] }}</span></td>
+    <td class="mono">{{ r.package_id }}</td>
+    <td class="mono">{{ r.elapsed_sec }}</td>
+    <td><span class="tag st-{{ r.result }}">{{ io_result_labels[r.result] }}</span></td>
+    <td>{{ r.error }}</td>
+    <td>
+      {% if r.order_ids %}
+        {% for oid in r.order_ids %}<span class="tag st-RESTORING mono">{{ oid }}</span> {% endfor %}
+      {% else %}
+        <span class="muted">（无）</span>
+      {% endif %}
+    </td>
+    <td class="mono">{{ r.started_at }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="8" class="muted">（暂无超阈值的单次读写；可先在上方挂起下一次冷盘读/热卷写卡顿并发起调阅）</td></tr>
   {% endfor %}
 </table>
 

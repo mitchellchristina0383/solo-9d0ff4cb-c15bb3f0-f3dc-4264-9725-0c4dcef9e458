@@ -9,7 +9,11 @@
 - 空间不足时自动回收闲置副本（有未归还调阅单的副本必须保留），腾不出空间则拒绝申请；
 - 恢复失败（如冷包损坏校验不过）清掉残件和本次占用，等这份副本的调阅单报错，
   其他已可下载的调阅单不受影响；
-- 支持暂停/继续恢复、模拟冷包损坏、查看调阅单状态与热卷用量。
+- 支持暂停/继续恢复、模拟冷包损坏、查看调阅单状态与热卷用量；
+- 磁盘读写卡顿监控：可模拟“下一次冷盘读/热卷写”卡顿并手动放行，单次读写耗时超过
+  告警阈值即记入最近 20 条卡顿记录（只计本次读写本身，暂停、分块间延时、校验不计），
+  记录标明冷盘读/热卷写、包号、耗时、结果与期间等待这份恢复的调阅单；服务端记录，
+  网页没开也不丢。
 """
 import hashlib
 import json
@@ -19,6 +23,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import deque
 from datetime import datetime
 
 from flask import (Flask, abort, flash, jsonify, redirect, render_template,
@@ -30,6 +35,12 @@ HOT_DIR = os.environ.get("HOT_DIR", os.path.join(BASE_DIR, "data", "hot"))
 HOT_QUOTA_BYTES = int(os.environ.get("HOT_QUOTA_BYTES", str(64 * 1024 * 1024)))
 CHUNK_BYTES = int(os.environ.get("RESTORE_CHUNK_BYTES", str(1024 * 1024)))
 CHUNK_DELAY = float(os.environ.get("RESTORE_CHUNK_DELAY", "0.1"))
+# 单次磁盘读写告警阈值（秒）：只计读写本身耗时，暂停/分块间延时/校验均不计
+SLOW_IO_THRESHOLD = float(os.environ.get("SLOW_IO_THRESHOLD_SEC", "1.0"))
+SLOW_IO_HISTORY = 20  # 卡顿记录只保留最近 20 条
+
+IO_KIND_LABELS = {"COLD_READ": "冷盘读", "HOT_WRITE": "热卷写"}
+IO_RESULT_LABELS = {"OK": "正常返回", "ERROR": "报错"}
 
 # 内置样例冷包：(包号, 名称, 大小 MiB)
 SAMPLE_PACKAGES = [
@@ -56,6 +67,15 @@ lock = threading.RLock()
 packages = {}  # 包号   -> {id,title,size,sha256,path,corrupted}
 copies = {}    # 副本id -> {id,package_id,state,reserved,progress,paused,path,created_at,last_used}
 orders = {}    # 单号   -> {id,package_id,copy_id,state,error,created_at,downloads}
+
+# ---- 磁盘读写卡顿监控（全部在 lock 内读写，事件对象本身只做等待/放行）----
+slow_io_threshold = SLOW_IO_THRESHOLD   # 告警阈值秒，可在页面/API 运行时调整
+slow_io_records = deque(maxlen=SLOW_IO_HISTORY)  # 最近 20 条卡顿记录
+# 值班员挂起的“下一次”卡顿：{"kind": COLD_READ/HOT_WRITE, "scheduled_at"}
+pending_io_block = None
+# 正在卡顿中的那次读写：含序号、类型、包号/副本号、开始时刻、等待中的调阅单与放行事件
+active_io = None
+io_seq = 0  # 读写序号（每次实际读写递增，同一次读写只记一条）
 
 
 def now_str():
@@ -127,6 +147,166 @@ def evict_copy_locked(copy):
     except OSError:
         pass
     copies.pop(copy["id"], None)
+
+
+# ---------------- 磁盘读写卡顿监控 ----------------
+
+def waiting_order_ids_locked(copy_id):
+    """当前在等这份恢复的调阅单（恢复中即处于等待状态）。"""
+    return sorted(o["id"] for o in orders.values()
+                  if o["copy_id"] == copy_id and o["state"] == "RESTORING")
+
+
+def schedule_io_block_locked(kind):
+    """挂起“下一次冷盘读/热卷写”：命中前页面可重复看到等待中的调阅单。"""
+    global pending_io_block
+    if kind not in IO_KIND_LABELS:
+        return None, f"未知读写类型：{kind}"
+    if pending_io_block is not None:
+        return None, (f"已挂起一次{IO_KIND_LABELS[pending_io_block['kind']]}卡顿，"
+                      "请先放行或复位后再设置")
+    if active_io is not None:
+        return None, (f"当前已有一次{IO_KIND_LABELS[active_io['kind']]}读写卡顿中，"
+                      "请先放行")
+    pending_io_block = {
+        "kind": kind,
+        "scheduled_at": now_str(),
+    }
+    return pending_io_block, None
+
+
+def release_active_io_locked(fail=False):
+    """手动放行卡着的那次读写；fail=True 时让它以报错结束。"""
+    global active_io
+    if active_io is None:
+        return None, "当前没有卡顿中的磁盘读写"
+    active = active_io
+    active["fail_after_release"] = fail
+    active["event"].set()
+    active_io = None
+    return active, None
+
+
+def run_blocking_io(kind, copy_id, package_id, func, *args):
+    """执行一次磁盘读写并返回 (结果, 异常)。
+
+    计时口径：从进入本次读写到本次读/写系统调用返回，只算这一次读写花的时间——
+    暂停等待、分块间 sleep、SHA-256 校验均在本函数之外，不计入。
+    若值班员挂起了本类型的“下一次卡顿”，则先阻塞在事件上，等待期间也计入本次
+    读写耗时，直到手动放行（或复位放行）。
+    无论是否模拟卡顿，只要本次读写耗时达到告警阈值就落一条卡顿记录。
+    """
+    global pending_io_block, active_io, io_seq
+    with lock:
+        block = None
+        if pending_io_block is not None and pending_io_block["kind"] == kind:
+            block = pending_io_block
+            pending_io_block = None
+        if block is not None:
+            io_seq += 1
+            active = {
+                "seq": io_seq,
+                "kind": kind,
+                "copy_id": copy_id,
+                "package_id": package_id,
+                "scheduled_at": block["scheduled_at"],
+                "started_at": now_str(),
+                "start_ts": time.monotonic(),
+                "order_ids": waiting_order_ids_locked(copy_id),
+                "fail_after_release": False,
+                "event": threading.Event(),
+            }
+            active_io = active
+            event = active["event"]
+        else:
+            active = None
+            event = None
+
+    if event is not None:
+        event.wait()  # 卡住等手动放行（或 /api/reset 放行）
+
+    natural_started_at = now_str()  # 未模拟卡顿时，本次读写开始时间取调用时刻
+    start = time.monotonic()
+    exc = None
+    result = None
+    try:
+        result = func(*args)
+    except OSError as e:  # 真实读写报错
+        exc = e
+
+    with lock:
+        # 放行时选择“报错结束”：模拟磁盘读写失败（冷原件不动）
+        fail_injected = active is not None and active["fail_after_release"] and exc is None
+        if fail_injected:
+            exc = OSError("模拟磁盘读写故障：值班员手动放行时指定以报错结束")
+        total = (time.monotonic() - active["start_ts"]) if active is not None \
+            else (time.monotonic() - start)
+        if active_io is active and active is not None:
+            active_io = None
+        # 卡顿期间可能被复位；复位后副本/调阅单已清空，不再落记录
+        copy_still_exists = copies.get(copy_id) is not None
+        if copy_still_exists and total >= slow_io_threshold:
+            if active is not None:
+                seq = active["seq"]
+                started_at = active["started_at"]
+                scheduled_at = active["scheduled_at"]
+            else:
+                # 自然发生的慢读写（未挂起模拟）：落记录时才分配序号
+                io_seq += 1
+                seq = io_seq
+                started_at = natural_started_at
+                scheduled_at = ""
+            # 放行落记录时再快照：读写开始时在等、以及卡顿期间新挂上来的单
+            # 都算“期间曾等这份恢复的调阅单”；读写结束后才来的单不会补进旧记录
+            record = {
+                "seq": seq,
+                "kind": kind,
+                "package_id": package_id,
+                "copy_id": copy_id,
+                "started_at": started_at,
+                "scheduled_at": scheduled_at,
+                "elapsed_sec": round(total, 3),
+                "result": "ERROR" if (exc is not None) else "OK",
+                "error": str(exc) if exc is not None else "",
+                "order_ids": waiting_order_ids_locked(copy_id),
+            }
+            slow_io_records.append(record)
+    return result, exc
+
+
+def slow_io_record_dicts_locked():
+    out = []
+    for r in reversed(slow_io_records):  # 最新在前
+        out.append({k: r[k] for k in (
+            "seq", "kind", "package_id", "copy_id", "started_at",
+            "scheduled_at", "elapsed_sec", "result", "error", "order_ids")})
+    return out
+
+
+def io_block_dicts_locked():
+    """页面/API 用：挂起中的下一次卡顿 + 正在卡顿中的读写。"""
+    pending = None
+    if pending_io_block is not None:
+        pending = {
+            "kind": pending_io_block["kind"],
+            "kind_label": IO_KIND_LABELS[pending_io_block["kind"]],
+            "scheduled_at": pending_io_block["scheduled_at"],
+        }
+    active = None
+    if active_io is not None:
+        active = {
+            "seq": active_io["seq"],
+            "kind": active_io["kind"],
+            "kind_label": IO_KIND_LABELS[active_io["kind"]],
+            "package_id": active_io["package_id"],
+            "copy_id": active_io["copy_id"],
+            "scheduled_at": active_io["scheduled_at"],
+            "started_at": active_io["started_at"],
+            "elapsed_sec": round(time.monotonic() - active_io["start_ts"], 3),
+            # 实时反映卡顿期间新挂上来、仍在等这份恢复的调阅单
+            "order_ids": waiting_order_ids_locked(active_io["copy_id"]),
+        }
+    return pending, active
 
 
 def create_order(package_id):
@@ -217,21 +397,29 @@ def restore_worker(copy_id):
                     error = "恢复已取消"
                     break
                 if copy["paused"]:
-                    time.sleep(0.1)
+                    time.sleep(0.1)  # 暂停等待：不计入任何一次磁盘读写耗时
                     continue
-                data = src.read(CHUNK_BYTES)
+                # 冷盘读：本次读写单独计时（卡顿模拟也挂在这里）
+                data, io_err = run_blocking_io(
+                    "COLD_READ", copy_id, copy["package_id"], src.read, CHUNK_BYTES)
+                if io_err is not None:
+                    raise io_err
                 if not data:
                     break
                 if corrupted and first:  # 模拟冷包损坏：冷原件不动，读出的数据有坏块
                     data = bytes([data[0] ^ 0xFF]) + data[1:]
                 first = False
-                out.write(data)
-                h.update(data)
+                # 热卷写：本次读写单独计时（卡顿模拟也挂在这里）
+                _, io_err = run_blocking_io(
+                    "HOT_WRITE", copy_id, copy["package_id"], out.write, data)
+                if io_err is not None:
+                    raise io_err
+                h.update(data)  # 校验计算：不算磁盘读写耗时
                 with lock:
                     copy = copies.get(copy_id)
                     if copy is not None:
                         copy["progress"] += len(data)
-                time.sleep(CHUNK_DELAY)  # 模拟冷盘恢复耗时
+                time.sleep(CHUNK_DELAY)  # 分块间延时：不计入任何一次磁盘读写耗时
     except OSError as exc:
         error = f"恢复异常：{exc}"
 
@@ -286,6 +474,7 @@ def return_order(order_id):
 @app.get("/")
 def index():
     with lock:
+        pending_block, active_block = io_block_dicts_locked()
         return render_template(
             "index.html",
             packages=sorted(packages.values(), key=lambda p: p["id"]),
@@ -297,6 +486,12 @@ def index():
                            for c in copies.values()},
             order_labels=ORDER_STATE_LABELS,
             copy_labels=COPY_STATE_LABELS,
+            io_kind_labels=IO_KIND_LABELS,
+            io_result_labels=IO_RESULT_LABELS,
+            slow_io_threshold=slow_io_threshold,
+            pending_block=pending_block,
+            active_block=active_block,
+            slow_io_records=slow_io_record_dicts_locked(),
         )
 
 
@@ -373,14 +568,60 @@ def evict_copy(copy_id):
     return redirect(url_for("index"))
 
 
+@app.post("/io-blocks")
+def schedule_io_block_form():
+    kind = request.form.get("kind", "")
+    with lock:
+        _, error = schedule_io_block_locked(kind)
+    if error:
+        flash(error, "error")
+    else:
+        flash(f"已挂起下一次{IO_KIND_LABELS[kind]}：触发后将卡住，等手动放行", "ok")
+    return redirect(url_for("index"))
+
+
+@app.post("/io-blocks/release")
+def release_io_block_form():
+    fail = request.form.get("fail") == "1"
+    with lock:
+        _, error = release_active_io_locked(fail=fail)
+    if error:
+        flash(error, "error")
+    else:
+        flash("卡顿中的读写已放行（按报错结束）" if fail else "卡顿中的读写已放行", "ok")
+    return redirect(url_for("index"))
+
+
+@app.post("/slow-io-threshold")
+def set_slow_io_threshold_form():
+    global slow_io_threshold
+    raw = request.form.get("threshold", "")
+    try:
+        value = float(raw)
+        if value <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        flash(f"告警阈值需为正数秒，收到：{raw!r}", "error")
+        return redirect(url_for("index"))
+    with lock:
+        slow_io_threshold = value
+    flash(f"单次读写告警阈值已设为 {value} 秒", "ok")
+    return redirect(url_for("index"))
+
+
 # ---------------- JSON API（页面与自动化实测共用） ----------------
 
 @app.get("/api/status")
 def api_status():
     with lock:
+        pending_block, active_block = io_block_dicts_locked()
         return jsonify({
             "quota_bytes": HOT_QUOTA_BYTES,
             "used_bytes": used_bytes_locked(),
+            "slow_io_threshold_sec": slow_io_threshold,
+            "pending_io_block": pending_block,
+            "active_io": active_block,
+            "slow_io_records": slow_io_record_dicts_locked(),
             "packages": [{
                 "id": p["id"], "title": p["title"], "size_bytes": p["size"],
                 "sha256": p["sha256"], "corrupted": p["corrupted"],
@@ -436,17 +677,94 @@ def api_toggle_pause(copy_id):
         return jsonify({"id": copy_id, "paused": copy["paused"]})
 
 
+@app.post("/api/io-blocks")
+def api_schedule_io_block():
+    """挂起下一次冷盘读（COLD_READ）或热卷写（HOT_WRITE）模拟卡顿。"""
+    data = request.get_json(silent=True) or {}
+    kind = data.get("kind", "")
+    with lock:
+        block, error = schedule_io_block_locked(kind)
+    if error:
+        return jsonify({"error": error}), 409
+    return jsonify({
+        "kind": block["kind"], "scheduled_at": block["scheduled_at"],
+        "message": f"下一次{IO_KIND_LABELS[kind]}将卡住，等待手动放行",
+    }), 201
+
+
+@app.post("/api/io-blocks/release")
+def api_release_io_block():
+    """放行当前卡顿中的读写；fail=true 让该次读写以报错结束。"""
+    data = request.get_json(silent=True) or {}
+    fail = bool(data.get("fail", False))
+    with lock:
+        active, error = release_active_io_locked(fail=fail)
+    if error:
+        return jsonify({"error": error}), 409
+    return jsonify({
+        "seq": active["seq"], "kind": active["kind"],
+        "released": True, "fail": fail,
+        "message": "已放行（按报错结束）" if fail else "已放行",
+    })
+
+
+@app.get("/api/slow-io")
+def api_slow_io():
+    """卡顿记录（最近 20 条）与当前挂起/卡顿状态，供关页后回查。"""
+    with lock:
+        pending_block, active_block = io_block_dicts_locked()
+        return jsonify({
+            "threshold_sec": slow_io_threshold,
+            "history_limit": SLOW_IO_HISTORY,
+            "pending_io_block": pending_block,
+            "active_io": active_block,
+            "records": slow_io_record_dicts_locked(),
+        })
+
+
+@app.post("/api/slow-io/threshold")
+def api_set_slow_io_threshold():
+    """运行时调整单次读写告警阈值（秒，正数）。"""
+    global slow_io_threshold
+    data = request.get_json(silent=True) or {}
+    try:
+        value = float(data.get("threshold_sec", ""))
+        if value <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "threshold_sec 必须为正数秒"}), 400
+    with lock:
+        slow_io_threshold = value
+    return jsonify({"threshold_sec": value})
+
+
 @app.post("/api/reset")
 def api_reset():
-    """清空全部调阅单/热副本/损坏标记并擦除热卷（演示与实测用）。"""
+    """清空全部调阅单/热副本/损坏标记并擦除热卷（演示与实测用）。
+
+    同时撤掉挂起的卡顿模拟、放行卡住的读写并清空卡顿记录；
+    告警阈值保留当前运行值。
+    """
+    global pending_io_block, active_io
     with lock:
         copies.clear()
         orders.clear()
         for p in packages.values():
             p["corrupted"] = False
+        event_to_set = active_io["event"] if active_io is not None else None
+        had_active = active_io is not None
+        had_pending = pending_io_block is not None
+        pending_io_block = None
+        active_io = None
+        slow_io_records.clear()
+    # 事件在锁外 set，避免恢复线程被放行后立刻回来抢锁造成等待
+    if event_to_set is not None:
+        event_to_set.set()
     shutil.rmtree(HOT_DIR, ignore_errors=True)
     os.makedirs(HOT_DIR, exist_ok=True)
-    return jsonify({"ok": True})
+    return jsonify({"ok": True,
+                    "cleared_active_io": had_active,
+                    "cleared_pending_block": had_pending})
 
 
 # 模块加载即初始化（gunicorn 单 worker 多线程运行，状态在进程内存中）
